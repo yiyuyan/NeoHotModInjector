@@ -5,7 +5,10 @@
   "compatibilityLevel": "JAVA_21",
   "mixins": [
     "ex.ModConfigSpecMixin",
-    "fix.ChatComponentMixin"
+    "fix.ChatComponentMixin",
+    "fix.IdMapMixin",
+    "neo.NetworkRegistryMixin",
+    "reg.NeoRegistryMixin"
   ],
   "client": [
     "ex.ModsScreenMixin"

@@ -13,13 +13,18 @@ import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.logging.LogUtils;
 import net.minecraft.client.Minecraft;
 import net.minecraft.commands.Commands;
+import net.minecraft.core.Registry;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.item.Item;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.config.ModConfig;
 import net.neoforged.fml.event.config.ModConfigEvent;
+import net.neoforged.fml.event.lifecycle.FMLLoadCompleteEvent;
 import net.neoforged.fml.loading.FMLLoader;
 import net.neoforged.neoforge.client.event.*;
 import net.neoforged.neoforge.client.gui.ConfigurationScreen;
@@ -70,6 +75,7 @@ public class NHMJMod {
         modContainer.registerExtensionPoint(IConfigScreenFactory.class, ConfigurationScreen::new);
 
         eventBus.addListener(this::configLoadEvent);
+        //eventBus.addListener(this::loaded);
 
         new Thread(()->{
             while (Minecraft.getInstance().isRunning()){
@@ -163,6 +169,11 @@ public class NHMJMod {
             return 0;
         })));
     }
+
+    /* test NeoRegistryMixin
+    public void loaded(FMLLoadCompleteEvent event){
+        Registry.register(BuiltInRegistries.ITEM, Objects.requireNonNull(ResourceLocation.tryBuild(MODID, "test_item")),new Item(new Item.Properties()));
+    }*/
 
     public static File selectMod(){
         if(Boolean.parseBoolean(System.getProperty("java.awt.headless"))){

@@ -22,12 +22,18 @@ import net.minecraft.client.gui.screens.MenuScreens;
 import net.minecraft.client.gui.screens.inventory.tooltip.ClientTooltipComponent;
 import net.minecraft.client.gui.screens.worldselection.PresetEditor;
 import net.minecraft.client.renderer.DimensionSpecialEffects;
+import net.minecraft.core.Registry;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.gametest.framework.GameTestRegistry;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.packs.PackType;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.SpawnPlacements;
+import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
+import net.minecraft.world.entity.ai.attributes.DefaultAttributes;
 import net.minecraft.world.inventory.RecipeBookType;
 import net.minecraft.world.inventory.tooltip.TooltipComponent;
 import net.minecraft.world.item.crafting.RecipeHolder;
@@ -56,9 +62,13 @@ import net.neoforged.neoforge.client.gui.ClientTooltipComponentManager;
 import net.neoforged.neoforge.client.gui.ConfigurationScreen;
 import net.neoforged.neoforge.client.gui.map.MapDecorationRendererManager;
 import net.neoforged.neoforge.client.gui.map.RegisterMapDecorationRenderersEvent;
+import net.neoforged.neoforge.common.CommonHooks;
 import net.neoforged.neoforge.event.RegisterGameTestsEvent;
+import net.neoforged.neoforge.event.entity.EntityAttributeCreationEvent;
+import net.neoforged.neoforge.event.entity.EntityAttributeModificationEvent;
 import net.neoforged.neoforge.gametest.GameTestHooks;
 import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
+import net.neoforged.neoforge.registries.*;
 import net.neoforged.neoforge.resource.ResourcePackLoader;
 import net.neoforged.neoforgespi.language.IModFileInfo;
 import net.neoforged.neoforgespi.language.IModInfo;
@@ -108,12 +118,22 @@ public final class Injector {
 
     public static final MethodHandles.Lookup lookup;
 
+    public static final MethodHandle REGISTER_EVENT,NEW_REGISTRY_EVENT,MODIFY_REGISTRIES_EVENT;
+    public static final MethodHandle NEW_REGISTRY_EVENT_FILL,NEW_REGISTRY_PROCESS;
+
     static {
         try {
             mixinConfigClass = Class.forName("org.spongepowered.asm.mixin.transformer.MixinConfig");
             lookup = getFieldValue(MethodHandles.Lookup.class, "IMPL_LOOKUP", MethodHandles.Lookup.class);
-        } catch (ClassNotFoundException e) {
-            throw new RuntimeException("Failed to get mixin config class.",e);
+
+            REGISTER_EVENT = lookup.findConstructor(RegisterEvent.class,MethodType.methodType(void.class, ResourceKey.class,Registry.class));
+            NEW_REGISTRY_EVENT = lookup.findConstructor(NewRegistryEvent.class,MethodType.methodType(void.class));
+            MODIFY_REGISTRIES_EVENT = lookup.findConstructor(ModifyRegistriesEvent.class,MethodType.methodType(void.class));
+
+            NEW_REGISTRY_EVENT_FILL = lookup.findVirtual(NewRegistryEvent.class,"fill",MethodType.methodType(void.class));
+            NEW_REGISTRY_PROCESS = lookup.findVirtual(DataPackRegistryEvent.NewRegistry.class,"process",MethodType.methodType(void.class));
+        } catch (ClassNotFoundException | NoSuchMethodException | IllegalAccessException e) {
+            throw new RuntimeException("Failed to get need classes.",e);
         }
     }
 
@@ -410,7 +430,7 @@ public final class Injector {
                 DimensionSpecialEffects defaultEffects = (DimensionSpecialEffects) preRegisterVanillaEffectsMH.invoke(effects);
                 setFieldValueWithTargetClass(DimensionSpecialEffectsManager.class,null, "DEFAULT_EFFECTS", defaultEffects);
                 HashMap<ResourceLocation, DimensionSpecialEffects> effectsD = new HashMap(effects);
-                effectsD.putAll((Map) UnsafeUtils.getFieldValue(DimensionSpecialEffectsManager.class, "EFFECTS", Map.class));
+                effectsD.putAll(UnsafeUtils.getFieldValue(DimensionSpecialEffectsManager.class, "EFFECTS", Map.class));
                 modContainer.acceptEvent(new RegisterDimensionSpecialEffectsEvent(effectsD));
                 setFieldValueWithTargetClass(DimensionSpecialEffectsManager.class,null, "EFFECTS", ImmutableMap.copyOf(effectsD));
             } catch (Throwable e) {
@@ -422,7 +442,7 @@ public final class Injector {
                 HashMap<ResourceLocation, RenderTypeGroup> renderTypes = new HashMap();
                 preRegisterVanillaRenderTypesMH.invoke(renderTypes);
                 HashMap<ResourceLocation, RenderTypeGroup> renderTypesD = new HashMap(renderTypes);
-                renderTypesD.putAll((Map) UnsafeUtils.getFieldValue(NamedRenderTypeManager.class, "RENDER_TYPES", Map.class));
+                renderTypesD.putAll(UnsafeUtils.getFieldValue(NamedRenderTypeManager.class, "RENDER_TYPES", Map.class));
                 modContainer.acceptEvent(new RegisterNamedRenderTypesEvent(renderTypesD));
                 setFieldValueWithTargetClass(NamedRenderTypeManager.class,null, "RENDER_TYPES", ImmutableMap.copyOf(renderTypesD));
             } catch (Throwable e) {
@@ -455,9 +475,93 @@ public final class Injector {
             modContainer.acceptEvent(new RegisterRenderBuffersEvent(Minecraft.getInstance().renderBuffers.bufferSource.fixedBuffers));
         }
 
+        postRegistryEvent(containerList);
+        postNewRegistryEvent(containerList);
+
         Minecraft.getInstance().reloadResourcePacks();
 
         toastComponent.addToast(new SystemToast(SystemToast.SystemToastId.PERIODIC_NOTIFICATION,Component.literal("Inject successfully!"),Component.literal(path.toFile().getName())));
+    }
+
+    private static void postRegistryEvent(List<ModContainer> containerList) {
+        for (ModContainer container : containerList) {
+            Set<ResourceLocation> ordered = GameData.getRegistrationOrder();
+
+            RuntimeException aggregate = new RuntimeException();
+            for (ResourceLocation rootRegistryName : ordered) {
+                try {
+                    ResourceKey<? extends Registry<?>> registryKey = ResourceKey.createRegistryKey(rootRegistryName);
+                    Registry<?> registry = Objects.requireNonNull(BuiltInRegistries.REGISTRY.get(rootRegistryName));
+                    RegisterEvent registerEvent = createRegEvent(registryKey, registry);
+
+                    LOGGER.debug("REGISTERING {}", registryKey.location());
+
+                    container.acceptEvent(registerEvent);
+                } catch (Throwable t) {
+                    aggregate.addSuppressed(t);
+                }
+            }
+            if (aggregate.getSuppressed().length > 0) {
+                LOGGER.error("Failed to register some entries, see suppressed exceptions for details", aggregate);
+                LOGGER.error("Rolling back to VANILLA state");
+                RegistryManager.revertToVanilla();
+                throw aggregate;
+            } else {
+                container.acceptEvent(new EntityAttributeCreationEvent(UnsafeUtils.getFieldValue(CommonHooks.class,"FORGE_ATTRIBUTES",Map.class)));
+                Map<EntityType<? extends LivingEntity>, AttributeSupplier.Builder> finalMap = new HashMap();
+               container.acceptEvent(new EntityAttributeModificationEvent(finalMap));
+                finalMap.forEach((k, v) -> {
+                    AttributeSupplier supplier = DefaultAttributes.getSupplier(k);
+                    AttributeSupplier.Builder newBuilder = new AttributeSupplier.Builder(supplier);
+                    newBuilder.combine(v);
+                    UnsafeUtils.getFieldValue(CommonHooks.class,"FORGE_ATTRIBUTES",Map.class).put(k, newBuilder.build());
+                });
+
+                SpawnPlacements.fireSpawnPlacementEvent();
+                //CreativeModeTabRegistry.sortTabs();
+            }
+        }
+    }
+
+    public static void postNewRegistryEvent(List<ModContainer> modContainers) throws Throwable {
+        for (ModContainer modContainer : modContainers) {
+            NewRegistryEvent event = (NewRegistryEvent) NEW_REGISTRY_EVENT.invoke();
+            DataPackRegistryEvent.NewRegistry dataPackEvent = new DataPackRegistryEvent.NewRegistry();
+            Field field = RegistryManager.class.getDeclaredField("vanillaRegistryKeys");
+            field.setAccessible(true);
+            field.set(null,Set.copyOf(BuiltInRegistries.REGISTRY.keySet()));
+
+            modContainer.acceptEvent(event);
+            modContainer.acceptEvent(dataPackEvent);
+
+            NEW_REGISTRY_EVENT_FILL.invoke(event);
+            NEW_REGISTRY_PROCESS.invoke(dataPackEvent);
+
+            modContainer.acceptEvent((ModifyRegistriesEvent)MODIFY_REGISTRIES_EVENT.invoke());
+
+            if(getPendingModdedRegistries()!=null){
+                getPendingModdedRegistries().removeIf(BuiltInRegistries.REGISTRY::containsKey);
+                if (!getPendingModdedRegistries().isEmpty()) {
+                    throw new IllegalStateException("The following registries were created but not registered to NewRegistryEvent:"
+                            + getPendingModdedRegistries().stream().map(ResourceLocation::toString).collect(Collectors.joining("\n\t - ", "\n\t - ", "")));
+                }
+                setPendingModdedRegistries();
+            }
+
+        }
+
+    }
+
+    private static void setPendingModdedRegistries(){
+        UnsafeUtils.setFieldValue(RegistryManager.class,"pendingModdedRegistries", null);
+    }
+
+    private static Set<ResourceLocation> getPendingModdedRegistries(){
+        return UnsafeUtils.getFieldValue(RegistryManager.class,"pendingModdedRegistries",Set.class);
+    }
+
+    private static RegisterEvent createRegEvent(ResourceKey<? extends Registry<?>> registryKey, Registry<?> registry) throws Throwable {
+        return (RegisterEvent) REGISTER_EVENT.invoke(registryKey,registry);
     }
 
     public static void registerGametests(ModContainer modContainer) {
